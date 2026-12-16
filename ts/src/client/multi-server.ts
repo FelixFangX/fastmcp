@@ -139,6 +139,8 @@ export class MultiServerClient implements IClient {
     if (entries.length === 0) throw new Error('mcpServers config is empty')
 
     const connected: Array<[string, SdkClient]> = []
+    const started: SdkClient[] = []
+    let aborted = false
 
     try {
       await Promise.all(
@@ -150,14 +152,27 @@ export class MultiServerClient implements IClient {
             undefined,
             { versionNegotiation: this._versionNegotiation },
           )
-          if (beforeConnect) await beforeConnect()
+          if (aborted) return
+          if (beforeConnect) {
+            await beforeConnect()
+            if (aborted) {
+              await transport.close().catch(() => {})
+              return
+            }
+          }
+          started.push(sdk)
           await sdk.connect(transport)
+          if (aborted) {
+            await sdk.close().catch(() => {})
+            return
+          }
           connected.push([name, sdk])
         }),
       )
     } catch (err) {
-      // Roll back any connections that succeeded before the failure.
-      await Promise.allSettled(connected.map(([, sdk]) => sdk.close()))
+      aborted = true
+      // Roll back any connections that succeeded or were already in flight before the failure.
+      await Promise.allSettled(started.map((sdk) => sdk.close()))
       throw err
     }
 

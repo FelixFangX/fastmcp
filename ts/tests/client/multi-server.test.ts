@@ -1,3 +1,6 @@
+import { createServer, request } from 'node:http'
+import { once } from 'node:events'
+import type { AddressInfo } from 'node:net'
 import { describe, it, expect, vi } from 'vitest'
 import { z } from 'zod/v4'
 import { FastMCP, ToolResult } from 'fastmcp-ts/server'
@@ -149,6 +152,97 @@ describe('Client — Multi-server', () => {
       })
       await expect(client.connect()).rejects.toThrow()
       expect(client.isConnected()).toBe(false)
+    })
+
+    it('closes late backend connections that complete after another backend fails', async () => {
+      const host = '127.0.0.1'
+      const app = new FastMCP({ name: 'good', version: '1.0.0' })
+      await app.run({ transport: 'http', host, port: 0 })
+      const { port, path } = app.address!
+
+      const deferred = () => {
+        let resolve!: () => void
+        const promise = new Promise<void>((r) => {
+          resolve = r
+        })
+        return { promise, resolve }
+      }
+      const held = deferred()
+      const release = deferred()
+      const initAborted = deferred()
+      const opened = deferred()
+      const lateClosed = deferred()
+      let activeGets = 0
+      let initForwarded = false
+
+      const proxy = createServer(async (req, res) => {
+        if (req.url === '/bad') {
+          await held.promise
+          res.writeHead(503).end('offline')
+          return
+        }
+        if (!initForwarded) {
+          initForwarded = true
+          req.on('close', () => {
+            if (!res.writableEnded) initAborted.resolve()
+          })
+          held.resolve()
+          await release.promise
+          if (req.destroyed || res.destroyed) return
+        }
+        const upstream = request(
+          { host, port, path, method: req.method, headers: req.headers },
+          (upstreamRes) => {
+            if (req.method === 'GET' && upstreamRes.statusCode === 200) {
+              activeGets++
+              opened.resolve()
+              req.on('close', () => {
+                activeGets--
+                if (activeGets === 0) lateClosed.resolve()
+              })
+            }
+            res.writeHead(upstreamRes.statusCode ?? 500, upstreamRes.headers)
+            upstreamRes.pipe(res)
+          },
+        )
+        upstream.on('error', () => {})
+        res.on('close', () => upstream.destroy())
+        req.pipe(upstream)
+      })
+      proxy.listen(0, host)
+      await once(proxy, 'listening')
+      const url = `http://${host}:${(proxy.address() as AddressInfo).port}`
+
+      const client = new MultiServerClient(
+        { mcpServers: { good: { url }, bad: { url: `${url}/bad` } } },
+        { versionNegotiation: { mode: 'legacy' } },
+      )
+
+      try {
+        await expect(client.connect()).rejects.toThrow()
+        expect(client.isConnected()).toBe(false)
+
+        // Release the held initialize request on the good backend. Either the
+        // in-flight initialize was already aborted, or any late GET stream that
+        // opens is immediately closed without requiring a separate client.close().
+        release.resolve()
+        await Promise.race([
+          initAborted.promise,
+          opened.promise.then(() =>
+            Promise.race([
+              lateClosed.promise,
+              new Promise((r) => setTimeout(r, 200)),
+            ]),
+          ),
+        ])
+
+        expect(activeGets).toBe(0)
+        expect(client.isConnected()).toBe(false)
+      } finally {
+        proxy.close()
+        proxy.closeAllConnections()
+        await app.close()
+      }
     })
   })
 
