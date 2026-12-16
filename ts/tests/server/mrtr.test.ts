@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest'
+import { z } from 'zod/v4'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
 import { Client } from '@modelcontextprotocol/client'
 import { FastMCP, inputRequired, acceptedContent } from 'fastmcp-ts/server'
@@ -133,6 +134,87 @@ describe('Server — Multi Round-Trip Requests (MRTR)', () => {
     expect(result.content).toEqual([{ type: 'text', text: 'Deleted 3 files' }])
 
     await client.close()
+  })
+
+  it('skips output schema validation for intermediate input_required results and validates the final output', async () => {
+    const mcp = new FastMCP({ name: 'mrtr-output-test' })
+    const child = new FastMCP({ name: 'mrtr-output-child' })
+
+    function makeChooseHandler(server: FastMCP, finalValue: unknown) {
+      return () => {
+        if (acceptedContent<{ ok: boolean }>(server.getContext().inputResponses, 'ask')?.ok) {
+          return finalValue
+        }
+        return inputRequired({
+          inputRequests: {
+            ask: inputRequired.elicit({
+              message: 'Select?',
+              requestedSchema: {
+                type: 'object',
+                properties: { ok: { type: 'boolean' } },
+              },
+            }),
+          },
+        })
+      }
+    }
+
+    const outputSchema = z.object({ selected: z.boolean() })
+    mcp.tool(
+      { name: 'checked', description: 'Confirm and return structured output', output: outputSchema },
+      makeChooseHandler(mcp, { selected: true }),
+    )
+    mcp.tool(
+      { name: 'invalidFinal', description: 'Confirm and return invalid output', output: outputSchema },
+      makeChooseHandler(mcp, { selected: 'nope' }),
+    )
+    child.tool(
+      { name: 'checked', description: 'Mounted confirm tool', output: outputSchema },
+      makeChooseHandler(child, { selected: true }),
+    )
+    mcp.mount(child, 'child')
+
+    await mcp.run({ transport: 'http', port: 0, host: '127.0.0.1' })
+    close = () => mcp.close()
+
+    for (const mode of ['legacy' as const, { pin: '2026-07-28' as const }]) {
+      const client = new Client(
+        { name: 'mrtr-output-client', version: '1.0.0' },
+        {
+          capabilities: { elicitation: { form: {} } },
+          versionNegotiation: { mode },
+        },
+      )
+      let asks = 0
+      client.setRequestHandler('elicitation/create', async () => {
+        asks++
+        return { action: 'accept' as const, content: { ok: true } }
+      })
+      await client.connect(
+        new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${mcp.address!.port}/mcp`)),
+      )
+
+      try {
+        asks = 0
+        const okResult = await client.callTool({ name: 'checked', arguments: {} })
+        expect(asks).toBe(1)
+        expect(okResult.isError).toBeUndefined()
+        expect(okResult.structuredContent).toEqual({ selected: true })
+
+        asks = 0
+        const mountedResult = await client.callTool({ name: 'child_checked', arguments: {} })
+        expect(asks).toBe(1)
+        expect(mountedResult.isError).toBeUndefined()
+        expect(mountedResult.structuredContent).toEqual({ selected: true })
+
+        asks = 0
+        const invalidResult = await client.callTool({ name: 'invalidFinal', arguments: {} })
+        expect(asks).toBe(1)
+        expect(invalidResult.isError).toBe(true)
+      } finally {
+        await client.close()
+      }
+    }
   })
 })
 
